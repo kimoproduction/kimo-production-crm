@@ -674,7 +674,48 @@ async def admin_sections(call: CallbackQuery):
         await call.answer("Нет доступа", show_alert=True); return
     action = call.data.split(":")[1]
     with db() as con:
-        if action == "stats":
+        if action == "dashboard":
+            clients_count = con.execute("SELECT COUNT(*) n FROM clients").fetchone()["n"]
+            orders_count = con.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"]
+            active_count = con.execute("SELECT COUNT(*) n FROM orders WHERE status NOT IN ('Завершён','Отменён')").fetchone()["n"]
+            paid_total = con.execute("SELECT COALESCE(SUM(p.amount),0) n FROM payments p JOIN orders o ON o.id=p.order_id WHERE o.status!='Отменён'").fetchone()["n"]
+            service_rows = con.execute("SELECT service,COUNT(*) n FROM orders WHERE status!='Отменён' GROUP BY service ORDER BY n DESC LIMIT 5").fetchall()
+            client_rows = con.execute("""SELECT c.full_name, COUNT(DISTINCT o.id) AS orders_count,
+                       COALESCE(SUM(CASE WHEN o.status!='Отменён' THEN p.amount ELSE 0 END),0) AS paid
+                       FROM clients c LEFT JOIN orders o ON o.user_id=c.user_id
+                       LEFT JOIN payments p ON p.order_id=o.id
+                       GROUP BY c.user_id ORDER BY paid DESC, orders_count DESC LIMIT 5""").fetchall()
+            month_names = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+            month_totals = {}
+            payment_rows = con.execute("SELECT p.amount,p.created_at,o.status FROM payments p JOIN orders o ON o.id=p.order_id WHERE o.status!='Отменён'").fetchall()
+            now = datetime.now()
+            for i in range(5, -1, -1):
+                year, month = now.year, now.month - i
+                while month <= 0:
+                    month += 12; year -= 1
+                month_totals[(year, month)] = 0.0
+            for row in payment_rows:
+                try:
+                    paid_date = datetime.strptime(row["created_at"], "%d.%m.%Y %H:%M")
+                    key = (paid_date.year, paid_date.month)
+                    if key in month_totals:
+                        month_totals[key] += float(row["amount"] or 0)
+                except (ValueError, TypeError):
+                    continue
+            month_lines = [f"{month_names[m-1]} {y}: {value:.0f} ₽" for (y,m), value in month_totals.items()]
+            service_lines = [f"{i+1}. {escape(r['service'])} — {r['n']} зак." for i,r in enumerate(service_rows)] or ["Пока нет заказов."]
+            client_lines = [f"{i+1}. {escape(r['full_name'] or 'Без имени')} — {float(r['paid'] or 0):.0f} ₽ · {r['orders_count']} зак." for i,r in enumerate(client_rows)] or ["Пока нет клиентов."]
+            text = (
+                "📉 <b>Аналитика KIMO PRODUCTION</b>\n\n"
+                f"Клиентов: <b>{clients_count}</b> · Заказов: <b>{orders_count}</b>\n"
+                f"Активных заказов: <b>{active_count}</b>\n"
+                f"Зафиксировано оплат: <b>{float(paid_total or 0):.2f} ₽</b>\n\n"
+                "<b>Популярные услуги</b>\n" + "\n".join(service_lines) + "\n\n"
+                "<b>Поступления по месяцам (6 месяцев)</b>\n" + "\n".join(month_lines) + "\n\n"
+                "<b>Клиенты по сумме оплат</b>\n" + "\n".join(client_lines) + "\n\n"
+                "<i>Оплаты учитываются после ручной фиксации в заказе. Отменённые заказы исключены.</i>"
+            )
+        elif action == "stats":
             clients = con.execute("SELECT COUNT(*) n FROM clients").fetchone()["n"]
             total = con.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"]
             active = con.execute("SELECT COUNT(*) n FROM orders WHERE status NOT IN ('Завершён','Отменён')").fetchone()["n"]

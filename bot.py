@@ -2,7 +2,7 @@ import os
 import asyncio
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
@@ -83,6 +83,12 @@ def init_db():
         cols = {r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()}
         if "amount" not in cols:
             con.execute("ALTER TABLE orders ADD COLUMN amount REAL DEFAULT 0")
+        ocols = {r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()}
+        if "last_reminder_at" not in ocols:
+            con.execute("ALTER TABLE orders ADD COLUMN last_reminder_at TEXT")
+            # Avoid sending a surprise reminder immediately after upgrading existing orders.
+            con.execute("UPDATE orders SET last_reminder_at=? WHERE last_reminder_at IS NULL",
+                        (datetime.now().isoformat(timespec="minutes"),))
         pcols = {r["name"] for r in con.execute("PRAGMA table_info(portfolio)").fetchall()}
         if "category" not in pcols:
             con.execute("ALTER TABLE portfolio ADD COLUMN category TEXT NOT NULL DEFAULT 'Другое'")
@@ -502,7 +508,8 @@ async def amount_finish(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     with db() as con:
-        con.execute("UPDATE orders SET amount=? WHERE id=?", (amount, data["order_id"]))
+        con.execute("UPDATE orders SET amount=?, last_reminder_at=? WHERE id=?",
+                    (amount, datetime.now().isoformat(timespec="minutes"), data["order_id"]))
     await state.clear()
     await message.answer(f"✅ Для заказа №{data['order_id']} записана сумма {amount:.0f} ₽.")
 
@@ -562,6 +569,8 @@ async def payment_finish(message: Message, state: FSMContext):
             return
         con.execute("INSERT INTO payments(order_id,amount,created_at,note) VALUES(?,?,?,?)",
                     (order_id, amount, datetime.now().strftime("%d.%m.%Y %H:%M"), ""))
+        con.execute("UPDATE orders SET last_reminder_at=? WHERE id=?",
+                    (datetime.now().isoformat(timespec="minutes"), order_id))
         new_paid = float(paid or 0) + amount
         new_balance = max(float(order["amount"] or 0) - new_paid, 0)
     await state.clear()
@@ -764,9 +773,53 @@ async def show_client_card(call: CallbackQuery):
 async def fallback(message: Message):
     await message.answer("Выберите раздел в меню или отправьте /start.", reply_markup=main_kb())
 
+async def payment_reminder_loop():
+    """Send a polite unpaid-balance reminder no more often than every 3 days."""
+    while True:
+        await asyncio.sleep(3600)
+        now = datetime.now()
+        cutoff = (now - timedelta(days=3)).isoformat(timespec="minutes")
+        with db() as con:
+            rows = con.execute(
+                "SELECT o.id, o.user_id, o.amount, o.last_reminder_at, "
+                "COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id),0) AS paid "
+                "FROM orders o WHERE o.status NOT IN ('Завершён','Отменён') AND o.amount>0 "
+                "AND (o.last_reminder_at IS NULL OR o.last_reminder_at<=?)",
+                (cutoff,)
+            ).fetchall()
+        for row in rows:
+            total = float(row["amount"] or 0)
+            paid = float(row["paid"] or 0)
+            balance = max(total - paid, 0)
+            if balance <= 0.00001:
+                continue
+            try:
+                await bot.send_message(
+                    row["user_id"],
+                    f"🟠 <b>KIMO PRODUCTION</b>\nНапоминаем об оплате заказа №{row['id']}.\n"
+                    f"Стоимость заказа: {total:.2f} ₽\nУже оплачено: {paid:.2f} ₽\n"
+                    f"Остаток к оплате: <b>{balance:.2f} ₽</b>\n\n"
+                    "Если вы уже внесли оплату, пожалуйста, не учитывайте это сообщение."
+                )
+            except Exception as exc:
+                logging.info("Не удалось отправить напоминание по заказу %s: %s", row["id"], exc)
+            finally:
+                # Record the attempt so a blocked/unavailable chat is not retried hourly.
+                with db() as con:
+                    con.execute("UPDATE orders SET last_reminder_at=? WHERE id=?",
+                                (now.isoformat(timespec="minutes"), row["id"]))
+
 async def main():
     init_db()
-    await dp.start_polling(bot)
+    reminder_task = asyncio.create_task(payment_reminder_loop())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        reminder_task.cancel()
+        try:
+            await reminder_task
+        except asyncio.CancelledError:
+            pass
 
 if __name__ == "__main__":
     asyncio.run(main())

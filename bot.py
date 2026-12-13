@@ -63,20 +63,24 @@ def init_db():
         )""")
         con.execute("""CREATE TABLE IF NOT EXISTS portfolio (
             id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL,
-            caption TEXT NOT NULL, created_at TEXT NOT NULL,
-            category TEXT NOT NULL DEFAULT 'Другое',
-            project_url TEXT NOT NULL DEFAULT ''
+            caption TEXT NOT NULL, created_at TEXT NOT NULL
         )""")
-        # Safe migrations: add new portfolio fields without deleting existing work.
-        portfolio_cols = {r["name"] for r in con.execute("PRAGMA table_info(portfolio)").fetchall()}
-        if "category" not in portfolio_cols:
-            con.execute("ALTER TABLE portfolio ADD COLUMN category TEXT NOT NULL DEFAULT 'Другое'")
-        if "project_url" not in portfolio_cols:
-            con.execute("ALTER TABLE portfolio ADD COLUMN project_url TEXT NOT NULL DEFAULT ''")
+        con.execute("""CREATE TABLE IF NOT EXISTS reviews (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+            comment TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""")
         # Safe migration for databases created by the first bot version.
         cols = {r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()}
         if "amount" not in cols:
             con.execute("ALTER TABLE orders ADD COLUMN amount REAL DEFAULT 0")
+        pcols = {r["name"] for r in con.execute("PRAGMA table_info(portfolio)").fetchall()}
+        if "category" not in pcols:
+            con.execute("ALTER TABLE portfolio ADD COLUMN category TEXT NOT NULL DEFAULT 'Другое'")
+        if "project_url" not in pcols:
+            con.execute("ALTER TABLE portfolio ADD COLUMN project_url TEXT NOT NULL DEFAULT ''")
         count = con.execute("SELECT COUNT(*) n FROM services").fetchone()["n"]
         if count == 0:
             con.executemany("INSERT INTO services(name,description,price) VALUES(?,?,?)", DEFAULT_SERVICES)
@@ -86,6 +90,7 @@ def main_kb():
         [KeyboardButton(text="🟠 Услуги"), KeyboardButton(text="💰 Прайс-лист")],
         [KeyboardButton(text="🖼 Портфолио"), KeyboardButton(text="📝 Оформить заказ")],
         [KeyboardButton(text="📦 Мои заказы"), KeyboardButton(text="📞 Связаться с нами")],
+        [KeyboardButton(text="⭐ Оставить отзыв")],
     ], resize_keyboard=True)
 
 def admin_kb():
@@ -98,6 +103,7 @@ def admin_kb():
          InlineKeyboardButton(text="🖼 Добавить работу", callback_data="adm:addwork")],
         [InlineKeyboardButton(text="💼 Финансы", callback_data="adm:finance")],
         [InlineKeyboardButton(text="🗂 Управление портфолио", callback_data="adm:portfolio")],
+        [InlineKeyboardButton(text="⭐ Отзывы клиентов", callback_data="adm:reviews")],
     ])
 
 def order_actions(order_id):
@@ -112,6 +118,10 @@ class OrderForm(StatesGroup):
     description = State()
     budget = State()
     contact = State()
+
+class ReviewForm(StatesGroup):
+    rating = State()
+    comment = State()
 
 class AdminForm(StatesGroup):
     reply = State()
@@ -179,10 +189,9 @@ async def portfolio(message: Message):
         return
     await message.answer("🖼 <b>Портфолио KIMO PRODUCTION</b>")
     for r in rows:
-        caption = f"<b>{escape(r['caption'])}</b>\nКатегория: {escape(r['category'] or 'Другое')}"
+        caption = f"<b>{escape(r['caption'])}</b>\n🏷 {escape(r['category'] or 'Другое')}"
         if r["project_url"]:
-            safe_url = escape(r["project_url"], quote=True)
-            caption += f'\n<a href="{safe_url}">Открыть проект</a>'
+            caption += f"\n🔗 {escape(r['project_url'])}"
         await message.answer_photo(r["file_id"], caption=caption)
 
 @dp.message(F.text == "📞 Связаться с нами")
@@ -243,6 +252,50 @@ async def order_contact(message: Message, state: FSMContext):
         f"Контакт: {escape(message.text.strip())}\nУслуга: {escape(data['service'])}\n"
         f"Задача: {escape(data['description'])}\nБюджет: {escape(data['budget'])}",
         reply_markup=order_actions(oid)
+    )
+
+@dp.message(F.text == "⭐ Оставить отзыв")
+async def review_start(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(ReviewForm.rating)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"⭐ {n}", callback_data=f"review:rating:{n}") for n in range(1, 6)]
+    ])
+    await message.answer("⭐ <b>Оцените работу KIMO PRODUCTION</b>\nВыберите оценку от 1 до 5:", reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("review:rating:"))
+async def review_rating(call: CallbackQuery, state: FSMContext):
+    rating = int(call.data.rsplit(":", 1)[1])
+    if rating < 1 or rating > 5:
+        await call.answer("Некорректная оценка", show_alert=True)
+        return
+    await state.update_data(review_rating=rating)
+    await state.set_state(ReviewForm.comment)
+    await call.message.answer(f"Вы выбрали {rating} из 5.\nТеперь напишите короткий отзыв о нашей работе.")
+    await call.answer("Оценка принята")
+
+@dp.message(ReviewForm.comment)
+async def review_comment(message: Message, state: FSMContext):
+    comment = (message.text or "").strip()
+    if not comment:
+        await message.answer("Пожалуйста, напишите отзыв текстом.")
+        return
+    data = await state.get_data()
+    user = message.from_user
+    created_at = datetime.now().strftime("%d.%m.%Y %H:%M")
+    with db() as con:
+        cur = con.execute(
+            "INSERT INTO reviews(user_id,rating,comment,created_at) VALUES(?,?,?,?)",
+            (user.id, data["review_rating"], comment, created_at)
+        )
+        review_id = cur.lastrowid
+    await state.clear()
+    await message.answer("Спасибо! ⭐ Ваш отзыв отправлен команде KIMO PRODUCTION.", reply_markup=main_kb())
+    await bot.send_message(
+        ADMIN_ID,
+        f"⭐ <b>Новый отзыв №{review_id}</b>\nОценка: <b>{data['review_rating']}/5</b>\n"
+        f"Клиент: {escape(user.full_name)} (@{escape(user.username or 'не указан')})\n"
+        f"ID: <code>{user.id}</code>\n\n{escape(comment)}"
     )
 
 @dp.message(F.text == "📦 Мои заказы")
@@ -346,47 +399,75 @@ async def add_work_start(call: CallbackQuery, state: FSMContext):
 async def add_work_photo(message: Message, state: FSMContext):
     await state.update_data(file_id=message.photo[-1].file_id)
     await state.set_state(AdminForm.portfolio_caption)
-    await message.answer("Введите название работы и короткое описание (можно в одном сообщении).")
+    await message.answer("Введите название работы или короткое описание.")
 
 @dp.message(AdminForm.portfolio_caption)
 async def add_work_caption(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.update_data(caption=(message.text or "").strip())
+    await state.update_data(caption=message.text.strip())
     await state.set_state(AdminForm.portfolio_category)
-    kb = ReplyKeyboardMarkup(keyboard=[
-        [KeyboardButton(text="Дизайн"), KeyboardButton(text="Сайты")],
-        [KeyboardButton(text="Видеомонтаж"), KeyboardButton(text="Telegram-боты")],
-        [KeyboardButton(text="Презентации"), KeyboardButton(text="Другое")],
-    ], resize_keyboard=True)
-    await message.answer("Выберите категорию работы.", reply_markup=kb)
+    await message.answer("Укажите категорию (например: Дизайн, Сайты, Монтаж, Боты).")
 
 @dp.message(AdminForm.portfolio_category)
 async def add_work_category(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.update_data(category=(message.text or "Другое").strip()[:40])
+    await state.update_data(category=message.text.strip())
     await state.set_state(AdminForm.portfolio_url)
-    await message.answer("Отправьте ссылку на проект или напишите «нет», если ссылки нет.", reply_markup=main_kb())
+    await message.answer("Отправьте ссылку на проект или напишите «нет», если ссылки нет.")
 
 @dp.message(AdminForm.portfolio_url)
 async def add_work_url(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    url = (message.text or "").strip()
-    if url.lower() in ("нет", "no", "-"):
-        url = ""
-    elif url and not url.startswith(("https://", "http://")):
-        await message.answer("Ссылка должна начинаться с https:// или http://. Либо напишите «нет».")
-        return
+    data = await state.get_data()
+    url = "" if message.text.strip().lower() in ("нет", "no", "-") else message.text.strip()
+    with db() as con:
+        con.execute("INSERT INTO portfolio(file_id,caption,created_at,category,project_url) VALUES(?,?,?,?,?)",
+                    (data["file_id"], data["caption"], datetime.now().strftime("%d.%m.%Y"), data["category"], url))
+    await state.clear()
+    await message.answer("✅ Работа добавлена в портфолио.")
+
+@dp.callback_query(F.data.startswith("pf:item:"))
+async def portfolio_item(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    item_id = int(call.data.split(":")[2])
+    with db() as con:
+        row = con.execute("SELECT id,caption,category,project_url FROM portfolio WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        await call.answer("Работа не найдена", show_alert=True); return
+    text = f"🖼 <b>{escape(row['caption'])}</b>\nКатегория: {escape(row['category'] or 'Другое')}\nСсылка: {escape(row['project_url'] or 'не указана')}"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Изменить описание", callback_data=f"pf:edit:{item_id}")],
+        [InlineKeyboardButton(text="🗑 Удалить работу", callback_data=f"pf:delete:{item_id}")],
+        [InlineKeyboardButton(text="↩️ К списку", callback_data="adm:portfolio")]
+    ])
+    await call.message.answer(text, reply_markup=kb)
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("pf:edit:"))
+async def portfolio_edit_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    item_id = int(call.data.split(":")[2])
+    await state.update_data(portfolio_id=item_id)
+    await state.set_state(AdminForm.portfolio_edit_caption)
+    await call.message.answer("Отправьте новое название или описание работы.")
+    await call.answer()
+
+@dp.message(AdminForm.portfolio_edit_caption)
+async def portfolio_edit_finish(message: Message, state: FSMContext):
     data = await state.get_data()
     with db() as con:
-        con.execute(
-            "INSERT INTO portfolio(file_id,caption,created_at,category,project_url) VALUES(?,?,?,?,?)",
-            (data["file_id"], data["caption"], datetime.now().strftime("%d.%m.%Y"), data["category"], url)
-        )
+        con.execute("UPDATE portfolio SET caption=? WHERE id=?", (message.text.strip(), data["portfolio_id"]))
     await state.clear()
-    await message.answer("✅ Работа добавлена в портфолио.", reply_markup=main_kb())
+    await message.answer("✅ Описание обновлено.")
+
+@dp.callback_query(F.data.startswith("pf:delete:"))
+async def portfolio_delete(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    item_id = int(call.data.split(":")[2])
+    with db() as con:
+        con.execute("DELETE FROM portfolio WHERE id=?", (item_id,))
+    await call.message.answer("🗑 Работа удалена из портфолио.")
+    await call.answer()
 
 @dp.callback_query(F.data.startswith("amount:"))
 async def amount_start(call: CallbackQuery, state: FSMContext):
@@ -414,69 +495,6 @@ async def amount_finish(message: Message, state: FSMContext):
         con.execute("UPDATE orders SET amount=? WHERE id=?", (amount, data["order_id"]))
     await state.clear()
     await message.answer(f"✅ Для заказа №{data['order_id']} записана сумма {amount:.0f} ₽.")
-
-@dp.callback_query(F.data.startswith("pf:item:"))
-async def portfolio_item(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-    item_id = int(call.data.split(":")[2])
-    with db() as con:
-        row = con.execute("SELECT id,caption,category,project_url FROM portfolio WHERE id=?", (item_id,)).fetchone()
-    if not row:
-        await call.answer("Работа не найдена", show_alert=True)
-        return
-    url_line = f"\nСсылка: {escape(row['project_url'])}" if row["project_url"] else "\nСсылка: нет"
-    text = (f"🖼 <b>Работа #{row['id']}</b>\n\nНазвание/описание: {escape(row['caption'])}"
-            f"\nКатегория: {escape(row['category'] or 'Другое')}{url_line}")
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✏️ Изменить описание", callback_data=f"pf:edit:{item_id}")],
-        [InlineKeyboardButton(text="🗑 Удалить работу", callback_data=f"pf:delete:{item_id}")],
-        [InlineKeyboardButton(text="↩️ К списку", callback_data="adm:portfolio")],
-    ])
-    await call.message.answer(text, reply_markup=kb)
-    await call.answer()
-
-@dp.callback_query(F.data.startswith("pf:edit:"))
-async def portfolio_edit_start(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-    item_id = int(call.data.split(":")[2])
-    with db() as con:
-        row = con.execute("SELECT id FROM portfolio WHERE id=?", (item_id,)).fetchone()
-    if not row:
-        await call.answer("Работа не найдена", show_alert=True)
-        return
-    await state.set_state(AdminForm.portfolio_edit_caption)
-    await state.update_data(portfolio_edit_id=item_id)
-    await call.message.answer(f"Отправьте новое название/описание для работы #{item_id}.")
-    await call.answer()
-
-@dp.message(AdminForm.portfolio_edit_caption)
-async def portfolio_edit_finish(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    data = await state.get_data()
-    with db() as con:
-        con.execute("UPDATE portfolio SET caption=? WHERE id=?", ((message.text or "").strip(), data["portfolio_edit_id"]))
-    await state.clear()
-    await message.answer("✅ Описание работы обновлено.")
-
-@dp.callback_query(F.data.startswith("pf:delete:"))
-async def portfolio_delete(call: CallbackQuery):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
-        return
-    item_id = int(call.data.split(":")[2])
-    with db() as con:
-        cur = con.execute("DELETE FROM portfolio WHERE id=?", (item_id,))
-    if cur.rowcount:
-        await call.message.answer(f"🗑 Работа #{item_id} удалена из портфолио.")
-    else:
-        await call.answer("Работа не найдена", show_alert=True)
-        return
-    await call.answer("Удалено")
 
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_sections(call: CallbackQuery):
@@ -520,16 +538,33 @@ async def admin_sections(call: CallbackQuery):
                 "<i>Расчёт ведётся по суммам, которые администратор указал в карточках заказов. "
                 "Это не подтверждение фактической оплаты.</i>"
             )
+        elif action == "reviews":
+            stats = con.execute("SELECT COUNT(*) AS n, COALESCE(AVG(rating),0) AS avg_rating FROM reviews").fetchone()
+            rows = con.execute(
+                "SELECT id,user_id,rating,comment,created_at FROM reviews ORDER BY id DESC LIMIT 15"
+            ).fetchall()
+            text = (
+                "⭐ <b>Отзывы клиентов</b>\n\n"
+                f"Всего отзывов: <b>{stats['n']}</b>\n"
+                f"Средняя оценка: <b>{stats['avg_rating']:.1f}/5</b>\n\n"
+            )
+            if rows:
+                text += "\n\n".join(
+                    f"<b>#{r['id']} · {r['rating']}/5</b> · {escape(r['created_at'])}\n"
+                    f"{escape(r['comment'][:250])}\nID клиента: <code>{r['user_id']}</code>"
+                    for r in rows
+                )
+            else:
+                text += "Пока отзывов нет."
         elif action == "portfolio":
             rows = con.execute("SELECT id,caption,category FROM portfolio ORDER BY id DESC LIMIT 30").fetchall()
-            text = "🗂 <b>Управление портфолио</b>\n\nВыберите работу для просмотра и редактирования."
-            portfolio_buttons = [
-                [InlineKeyboardButton(text=f"#{r['id']} · {(r['caption'] or 'Без названия')[:28]}", callback_data=f"pf:item:{r['id']}")]
-                for r in rows
-            ]
-            if not rows:
-                text = "🗂 <b>Портфолио пока пустое.</b> Добавьте первую работу через «🖼 Добавить работу»."
-            portfolio_markup = InlineKeyboardMarkup(inline_keyboard=portfolio_buttons) if portfolio_buttons else None
+            text = "🗂 <b>Управление портфолио</b>\n\nВыберите работу для просмотра или удаления."
+            portfolio_buttons = [[InlineKeyboardButton(
+                text=f"{(r['caption'] or 'Без названия')[:30]} · {r['category'] or 'Другое'}",
+                callback_data=f"pf:item:{r['id']}"
+            )] for r in rows]
+            portfolio_buttons.append([InlineKeyboardButton(text="➕ Добавить работу", callback_data="adm:addwork")])
+            portfolio_markup = InlineKeyboardMarkup(inline_keyboard=portfolio_buttons)
         elif action == "clients":
             rows = con.execute(
                 """SELECT c.full_name,c.username,c.user_id,
@@ -646,6 +681,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-        

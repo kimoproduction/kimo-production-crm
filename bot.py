@@ -88,6 +88,7 @@ def admin_kb():
          InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats")],
         [InlineKeyboardButton(text="💰 Изменить прайс", callback_data="adm:prices"),
          InlineKeyboardButton(text="🖼 Добавить работу", callback_data="adm:addwork")],
+        [InlineKeyboardButton(text="💼 Финансы", callback_data="adm:finance")],
     ])
 
 def order_actions(order_id):
@@ -378,7 +379,37 @@ async def admin_sections(call: CallbackQuery):
             total = con.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"]
             active = con.execute("SELECT COUNT(*) n FROM orders WHERE status NOT IN ('Завершён','Отменён')").fetchone()["n"]
             revenue = con.execute("SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status='Завершён'").fetchone()["n"]
-            text = f"📊 <b>Статистика</b>\n\nКлиентов: {clients}\nЗаявок: {total}\nАктивных заказов: {active}\nВыручка по завершённым заказам: {revenue:.0f} ₽"
+            text = f"📊 <b>Статистика</b>\\n\\nКлиентов: {clients}\\nЗаявок: {total}\\nАктивных заказов: {active}\\nСумма завершённых заказов: {revenue:.0f} ₽"
+        elif action == "finance":
+            total_amount = con.execute(
+                "SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status!='Отменён'"
+            ).fetchone()["n"]
+            completed_amount = con.execute(
+                "SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status='Завершён'"
+            ).fetchone()["n"]
+            active_amount = con.execute(
+                "SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status NOT IN ('Завершён','Отменён')"
+            ).fetchone()["n"]
+            completed_count = con.execute(
+                "SELECT COUNT(*) n FROM orders WHERE status='Завершён'"
+            ).fetchone()["n"]
+            month_amount = con.execute(
+                "SELECT COALESCE(SUM(amount),0) n FROM orders "
+                "WHERE status='Завершён' AND substr(created_at,4,7)=?",
+                (datetime.now().strftime("%m.%Y"),)
+            ).fetchone()["n"]
+            average = completed_amount / completed_count if completed_count else 0
+            text = (
+                "💼 <b>Финансы KIMO PRODUCTION</b>\\n\\n"
+                f"Сумма всех неотменённых заказов: <b>{total_amount:.0f} ₽</b>\\n"
+                f"Сумма завершённых заказов: <b>{completed_amount:.0f} ₽</b>\\n"
+                f"Сумма активных заказов: <b>{active_amount:.0f} ₽</b>\\n"
+                f"Завершено заказов: {completed_count}\\n"
+                f"Средняя сумма завершённого заказа: {average:.0f} ₽\\n"
+                f"Завершённые заказы за текущий месяц: <b>{month_amount:.0f} ₽</b>\\n\\n"
+                "<i>Расчёт ведётся по суммам, которые администратор указал в карточках заказов. "
+                "Это не подтверждение фактической оплаты.</i>"
+            )
         elif action == "clients":
             rows = con.execute("SELECT full_name,username,user_id FROM clients ORDER BY first_seen DESC LIMIT 20").fetchall()
             text = "👥 <b>Клиенты</b>\n\n" + ("\n".join(

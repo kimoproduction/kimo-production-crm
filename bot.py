@@ -72,6 +72,13 @@ def init_db():
             comment TEXT NOT NULL,
             created_at TEXT NOT NULL
         )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            amount REAL NOT NULL CHECK(amount > 0),
+            created_at TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT ''
+        )""")
         # Safe migration for databases created by the first bot version.
         cols = {r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()}
         if "amount" not in cols:
@@ -110,6 +117,8 @@ def order_actions(order_id):
     rows = [[InlineKeyboardButton(text=f"➡️ {s}", callback_data=f"st:{order_id}:{s}")] for s in STATUSES]
     rows.append([InlineKeyboardButton(text="💬 Ответить клиенту", callback_data=f"reply:{order_id}")])
     rows.append([InlineKeyboardButton(text="💵 Указать сумму заказа", callback_data=f"amount:{order_id}")])
+    rows.append([InlineKeyboardButton(text="💳 Зафиксировать оплату", callback_data=f"pay:{order_id}")])
+    rows.append([InlineKeyboardButton(text="📜 История оплат", callback_data=f"payhist:{order_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 class OrderForm(StatesGroup):
@@ -132,6 +141,7 @@ class AdminForm(StatesGroup):
     portfolio_url = State()
     portfolio_edit_caption = State()
     amount = State()
+    payment = State()
 
 async def register_client(user):
     with db() as con:
@@ -496,6 +506,91 @@ async def amount_finish(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(f"✅ Для заказа №{data['order_id']} записана сумма {amount:.0f} ₽.")
 
+@dp.callback_query(F.data.startswith("pay:"))
+async def payment_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    order_id = int(call.data.split(":")[1])
+    with db() as con:
+        order = con.execute("SELECT amount FROM orders WHERE id=?", (order_id,)).fetchone()
+        paid = con.execute("SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE order_id=?", (order_id,)).fetchone()["total"]
+    if not order:
+        await call.answer("Заказ не найден", show_alert=True)
+        return
+    total = float(order["amount"] or 0)
+    balance = max(total - float(paid or 0), 0)
+    if total <= 0:
+        await call.message.answer(f"Сначала укажите полную стоимость заказа №{order_id} кнопкой «Указать сумму заказа».")
+        await call.answer()
+        return
+    if balance <= 0:
+        await call.message.answer(f"Заказ №{order_id} уже полностью оплачен. Стоимость: {total:.2f} ₽.")
+        await call.answer()
+        return
+    await state.set_state(AdminForm.payment)
+    await state.update_data(payment_order_id=order_id)
+    await call.message.answer(
+        f"💳 Заказ №{order_id}\nСтоимость: {total:.2f} ₽\nУже оплачено: {float(paid or 0):.2f} ₽\nОсталось: {balance:.2f} ₽\n\n"
+        "Введите сумму поступившей оплаты в рублях (можно указать предоплату)."
+    )
+    await call.answer()
+
+@dp.message(AdminForm.payment)
+async def payment_finish(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        amount = float((message.text or "").replace(",", ".").replace("₽", "").replace(" ", ""))
+        if amount <= 0:
+            raise ValueError()
+    except ValueError:
+        await message.answer("Введите положительную сумму числом, например 1500 или 1500,50.")
+        return
+    data = await state.get_data()
+    order_id = int(data["payment_order_id"])
+    with db() as con:
+        order = con.execute("SELECT user_id,amount FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not order:
+            await state.clear()
+            await message.answer("Заказ не найден. Запись оплаты не создана.")
+            return
+        paid = con.execute("SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE order_id=?", (order_id,)).fetchone()["total"]
+        balance = max(float(order["amount"] or 0) - float(paid or 0), 0)
+        if amount > balance + 0.00001:
+            await message.answer(f"Сумма превышает остаток. Сейчас к оплате: {balance:.2f} ₽. Введите сумму не больше остатка.")
+            return
+        con.execute("INSERT INTO payments(order_id,amount,created_at,note) VALUES(?,?,?,?)",
+                    (order_id, amount, datetime.now().strftime("%d.%m.%Y %H:%M"), ""))
+        new_paid = float(paid or 0) + amount
+        new_balance = max(float(order["amount"] or 0) - new_paid, 0)
+    await state.clear()
+    payment_status = "полностью оплачен" if new_balance <= 0.00001 else f"остаток {new_balance:.2f} ₽"
+    await message.answer(f"✅ Оплата {amount:.2f} ₽ записана для заказа №{order_id}.\nВсего оплачено: {new_paid:.2f} ₽\nОстаток: {new_balance:.2f} ₽")
+    try:
+        await bot.send_message(order["user_id"], f"💳 По вашему заказу №{order_id} зафиксирована оплата {amount:.2f} ₽.\nВсего оплачено: {new_paid:.2f} ₽. Статус оплаты: {payment_status}.")
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith("payhist:"))
+async def payment_history(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    order_id = int(call.data.split(":")[1])
+    with db() as con:
+        order = con.execute("SELECT amount FROM orders WHERE id=?", (order_id,)).fetchone()
+        rows = con.execute("SELECT amount,created_at FROM payments WHERE order_id=? ORDER BY id DESC", (order_id,)).fetchall()
+    if not order:
+        await call.answer("Заказ не найден", show_alert=True)
+        return
+    paid = sum(float(r["amount"]) for r in rows)
+    total = float(order["amount"] or 0)
+    balance = max(total - paid, 0)
+    details = "\n".join(f"• {float(r['amount']):.2f} ₽ — {escape(r['created_at'])}" for r in rows) or "Платежей пока нет."
+    await call.message.answer(f"📜 <b>История оплат заказа №{order_id}</b>\n\nСтоимость: {total:.2f} ₽\nОплачено: {paid:.2f} ₽\nОстаток: {balance:.2f} ₽\n\n{details}")
+    await call.answer()
+
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_sections(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
@@ -509,34 +604,23 @@ async def admin_sections(call: CallbackQuery):
             revenue = con.execute("SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status='Завершён'").fetchone()["n"]
             text = f"📊 <b>Статистика</b>\\n\\nКлиентов: {clients}\\nЗаявок: {total}\\nАктивных заказов: {active}\\nСумма завершённых заказов: {revenue:.0f} ₽"
         elif action == "finance":
-            total_amount = con.execute(
-                "SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status!='Отменён'"
-            ).fetchone()["n"]
-            completed_amount = con.execute(
-                "SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status='Завершён'"
-            ).fetchone()["n"]
-            active_amount = con.execute(
-                "SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status NOT IN ('Завершён','Отменён')"
-            ).fetchone()["n"]
-            completed_count = con.execute(
-                "SELECT COUNT(*) n FROM orders WHERE status='Завершён'"
-            ).fetchone()["n"]
-            month_amount = con.execute(
-                "SELECT COALESCE(SUM(amount),0) n FROM orders "
-                "WHERE status='Завершён' AND substr(created_at,4,7)=?",
+            total_amount = con.execute("SELECT COALESCE(SUM(amount),0) n FROM orders WHERE status!='Отменён'").fetchone()["n"]
+            paid_amount = con.execute("SELECT COALESCE(SUM(p.amount),0) n FROM payments p JOIN orders o ON o.id=p.order_id WHERE o.status!='Отменён'").fetchone()["n"]
+            debt_amount = max(float(total_amount or 0) - float(paid_amount or 0), 0)
+            completed_count = con.execute("SELECT COUNT(*) n FROM orders WHERE status='Завершён'").fetchone()["n"]
+            month_paid = con.execute(
+                "SELECT COALESCE(SUM(p.amount),0) n FROM payments p JOIN orders o ON o.id=p.order_id WHERE substr(p.created_at,4,7)=? AND o.status!='Отменён'",
                 (datetime.now().strftime("%m.%Y"),)
             ).fetchone()["n"]
-            average = completed_amount / completed_count if completed_count else 0
             text = (
-                "💼 <b>Финансы KIMO PRODUCTION</b>\\n\\n"
-                f"Сумма всех неотменённых заказов: <b>{total_amount:.0f} ₽</b>\\n"
-                f"Сумма завершённых заказов: <b>{completed_amount:.0f} ₽</b>\\n"
-                f"Сумма активных заказов: <b>{active_amount:.0f} ₽</b>\\n"
-                f"Завершено заказов: {completed_count}\\n"
-                f"Средняя сумма завершённого заказа: {average:.0f} ₽\\n"
-                f"Завершённые заказы за текущий месяц: <b>{month_amount:.0f} ₽</b>\\n\\n"
-                "<i>Расчёт ведётся по суммам, которые администратор указал в карточках заказов. "
-                "Это не подтверждение фактической оплаты.</i>"
+                "💼 <b>Финансы KIMO PRODUCTION</b>\n\n"
+                f"Стоимость неотменённых заказов: <b>{float(total_amount or 0):.2f} ₽</b>\n"
+                f"Фактически зафиксировано оплат: <b>{float(paid_amount or 0):.2f} ₽</b>\n"
+                f"Остаток к получению: <b>{debt_amount:.2f} ₽</b>\n"
+                f"Поступления за текущий месяц: <b>{float(month_paid or 0):.2f} ₽</b>\n"
+                f"Завершено заказов: {completed_count}\n\n"
+                "<i>Поступления учитываются только после ручной фиксации администратором в карточке заказа. "
+                "Проверьте банковские/платёжные операции отдельно.</i>"
             )
         elif action == "reviews":
             stats = con.execute("SELECT COUNT(*) AS n, COALESCE(AVG(rating),0) AS avg_rating FROM reviews").fetchone()
@@ -588,11 +672,15 @@ async def admin_sections(call: CallbackQuery):
             clients_markup = InlineKeyboardMarkup(inline_keyboard=client_buttons) if client_buttons else None
         else:
             where = "WHERE status='Новый'" if action == "new" else ""
-            rows = con.execute(f"SELECT id,name,service,status,created_at FROM orders {where} ORDER BY id DESC LIMIT 15").fetchall()
+            rows = con.execute(f"SELECT id,name,service,status,created_at,amount FROM orders {where} ORDER BY id DESC LIMIT 15").fetchall()
             text = "📥 <b>Новые заявки</b>\n\n" if action == "new" else "📦 <b>Последние заказы</b>\n\n"
-            text += "\n\n".join(
-                f"№{r['id']} • {escape(r['name'])}\n{escape(r['service'])}\nСтатус: {escape(r['status'])} • {escape(r['created_at'])}" for r in rows
-            ) or "Заявок пока нет."
+            order_lines = []
+            for r in rows:
+                paid_row = con.execute("SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE order_id=?", (r["id"],)).fetchone()
+                paid_value = float(paid_row["total"] or 0)
+                due_value = max(float(r["amount"] or 0) - paid_value, 0)
+                order_lines.append(f"№{r['id']} • {escape(r['name'])}\n{escape(r['service'])}\nСтатус: {escape(r['status'])} • {escape(r['created_at'])}\nОплачено: {paid_value:.2f} ₽ · Остаток: {due_value:.2f} ₽")
+            text += "\n\n".join(order_lines) or "Заявок пока нет."
     if action == "clients":
         await call.message.answer(text, reply_markup=clients_markup)
     elif action == "portfolio":
@@ -632,8 +720,9 @@ async def show_client_card(call: CallbackQuery):
             (user_id,)
         ).fetchone()
         orders = con.execute(
-            """SELECT id,service,status,created_at,amount
-               FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10""",
+            """SELECT o.id,o.service,o.status,o.created_at,o.amount,
+                      COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.order_id=o.id),0) AS paid
+               FROM orders o WHERE o.user_id=? ORDER BY o.id DESC LIMIT 10""",
             (user_id,)
         ).fetchall()
         latest_contact = con.execute(

@@ -2,6 +2,8 @@ import os
 import asyncio
 import logging
 import sqlite3
+import secrets
+import string
 from datetime import datetime, timedelta
 from html import escape
 
@@ -85,6 +87,20 @@ def init_db():
             created_at TEXT NOT NULL,
             rewarded_at TEXT
         )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS gift_certificates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,
+            user_id INTEGER NOT NULL,
+            amount REAL NOT NULL CHECK(amount > 0),
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            redeemed_at TEXT
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS client_discounts (
+            user_id INTEGER PRIMARY KEY,
+            percent INTEGER NOT NULL CHECK(percent BETWEEN 1 AND 90),
+            updated_at TEXT NOT NULL
+        )""")
         con.execute("""CREATE TABLE IF NOT EXISTS referral_rewards (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -124,7 +140,7 @@ def main_kb():
         [KeyboardButton(text="🖼 Портфолио"), KeyboardButton(text="📝 Оформить заказ")],
         [KeyboardButton(text="📦 Мои заказы"), KeyboardButton(text="📞 Связаться с нами")],
         [KeyboardButton(text="⭐ Оставить отзыв"), KeyboardButton(text="🎁 Пригласить друга")],
-        [KeyboardButton(text="💳 Мои бонусы")],
+        [KeyboardButton(text="💳 Мои бонусы"), KeyboardButton(text="🎟 Мои подарки")],
     ], resize_keyboard=True)
 
 def admin_kb():
@@ -258,6 +274,106 @@ async def admin_use_bonus(message: Message):
         await bot.send_message(uid, f"🎁 Ваши бонусы использованы: {amount:.2f} ₽. Спасибо, что выбираете KIMO PRODUCTION!")
     except Exception:
         pass
+
+@dp.message(Command("gift_create"))
+async def gift_create(message: Message):
+    """Admin: /gift_create USER_ID AMOUNT — issue a one-time certificate."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3:
+        await message.answer("Формат: /gift_create ID_клиента сумма\nНоминалы: 500, 1000, 3000 или 5000 ₽.")
+        return
+    try:
+        uid, amount = int(parts[1]), int(parts[2])
+        if amount not in (500, 1000, 3000, 5000):
+            raise ValueError()
+    except ValueError:
+        await message.answer("Проверь ID клиента и номинал: 500, 1000, 3000 или 5000 ₽.")
+        return
+    with db() as con:
+        exists = con.execute("SELECT user_id FROM clients WHERE user_id=?", (uid,)).fetchone()
+        if not exists:
+            await message.answer("Клиент не найден в CRM. Он должен сначала запустить бота через /start.")
+            return
+        code = "KIMO-" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(10))
+        con.execute("INSERT INTO gift_certificates(code,user_id,amount,created_at) VALUES(?,?,?,?)",
+                    (code, uid, amount, datetime.now().isoformat(timespec="minutes")))
+    await message.answer(f"✅ Сертификат на {amount} ₽ создан. Код: <code>{code}</code>")
+    try:
+        await bot.send_message(uid, f"🎁 Вам подарили сертификат KIMO PRODUCTION на <b>{amount} ₽</b>!\nКод: <code>{code}</code>\nАктивируйте его командой /gift_redeem {code}.")
+    except Exception:
+        await message.answer("Не удалось доставить уведомление клиенту. Код можно передать вручную.")
+
+@dp.message(Command("gift_redeem"))
+async def gift_redeem(message: Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) != 2:
+        await message.answer("Формат: /gift_redeem КОД_СЕРТИФИКАТА")
+        return
+    code = parts[1].strip().upper()
+    uid = message.from_user.id
+    with db() as con:
+        cert = con.execute("SELECT id,user_id,amount,status FROM gift_certificates WHERE code=?", (code,)).fetchone()
+        if not cert or cert["user_id"] != uid or cert["status"] != "active":
+            await message.answer("Сертификат не найден, уже использован или выпущен для другого клиента.")
+            return
+        now_stamp = datetime.now().isoformat(timespec="minutes")
+        con.execute("UPDATE gift_certificates SET status='redeemed',redeemed_at=? WHERE id=? AND status='active'", (now_stamp, cert["id"]))
+        con.execute("INSERT INTO referral_rewards(user_id,invited_user_id,reward_type,amount,status,created_at) VALUES(?,?,?,?,?,?)",
+                    (uid, uid, "gift_certificate", float(cert["amount"]), "available", now_stamp))
+    await message.answer(f"🎉 Сертификат активирован! На ваш бонусный баланс зачислено {float(cert['amount']):.0f} ₽. Посмотреть баланс можно в разделе «💳 Мои бонусы».")
+
+@dp.message(Command("discount"))
+async def set_client_discount(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3:
+        await message.answer("Формат: /discount ID_клиента ПРОЦЕНТ\nНапример: /discount 123456789 10")
+        return
+    try:
+        uid, percent = int(parts[1]), int(parts[2])
+        if not 1 <= percent <= 90:
+            raise ValueError()
+    except ValueError:
+        await message.answer("Укажи ID и скидку от 1 до 90%.")
+        return
+    with db() as con:
+        con.execute("INSERT INTO client_discounts(user_id,percent,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET percent=excluded.percent,updated_at=excluded.updated_at",
+                    (uid, percent, datetime.now().isoformat(timespec="minutes")))
+    await message.answer(f"✅ Клиенту {uid} установлена персональная скидка {percent}%.")
+    try:
+        await bot.send_message(uid, f"🏷 Для вас активирована персональная скидка {percent}% на услуги KIMO PRODUCTION. Уточните её применение у менеджера при согласовании заказа.")
+    except Exception:
+        await message.answer("Скидка сохранена, но уведомление клиенту доставить не удалось.")
+
+@dp.message(Command("discount_off"))
+async def remove_client_discount(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2:
+        await message.answer("Формат: /discount_off ID_клиента")
+        return
+    try:
+        uid = int(parts[1])
+    except ValueError:
+        await message.answer("ID клиента должен быть числом.")
+        return
+    with db() as con:
+        con.execute("DELETE FROM client_discounts WHERE user_id=?", (uid,))
+    await message.answer("✅ Персональная скидка отключена.")
+
+@dp.message(F.text == "🎟 Мои подарки")
+async def my_gifts(message: Message):
+    with db() as con:
+        gifts = con.execute("SELECT amount,status,created_at,redeemed_at FROM gift_certificates WHERE user_id=? ORDER BY id DESC LIMIT 10", (message.from_user.id,)).fetchall()
+        discount = con.execute("SELECT percent FROM client_discounts WHERE user_id=?", (message.from_user.id,)).fetchone()
+    lines = [f"• {float(g['amount']):.0f} ₽ — {'активен' if g['status']=='active' else 'активирован'}" for g in gifts]
+    await message.answer("🎟 <b>Ваши подарки и скидки</b>\n\n" + ("\n".join(lines) if lines else "Подарочных сертификатов пока нет.") +
+                         f"\n\nПерсональная скидка: <b>{int(discount['percent']) if discount else 0}%</b>" +
+                         "\n\nДля применения бонусов или скидки сообщите менеджеру при согласовании заказа.")
 
 @dp.message(Command("admin"))
 async def admin(message: Message, state: FSMContext):

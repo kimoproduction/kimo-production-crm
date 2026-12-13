@@ -79,7 +79,14 @@ def init_db():
             created_at TEXT NOT NULL,
             note TEXT NOT NULL DEFAULT ''
         )""")
-        # Safe migration for databases created by the first bot version.
+        con.execute("""CREATE TABLE IF NOT EXISTS promo_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL,
+            discount_type TEXT NOT NULL CHECK(discount_type IN ('percent','fixed')),
+            discount_value REAL NOT NULL CHECK(discount_value > 0),
+            max_uses INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+        )""")
+        # Safe migration for databases created by earlier bot versions.
         cols = {r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()}
         if "amount" not in cols:
             con.execute("ALTER TABLE orders ADD COLUMN amount REAL DEFAULT 0")
@@ -90,6 +97,12 @@ def init_db():
             con.execute("ALTER TABLE orders ADD COLUMN due_date TEXT")
         if "priority" not in ocols:
             con.execute("ALTER TABLE orders ADD COLUMN priority TEXT NOT NULL DEFAULT 'Обычный'")
+        if "promo_code" not in ocols:
+            con.execute("ALTER TABLE orders ADD COLUMN promo_code TEXT NOT NULL DEFAULT ''")
+        if "discount" not in ocols:
+            con.execute("ALTER TABLE orders ADD COLUMN discount REAL NOT NULL DEFAULT 0")
+        if "original_amount" not in ocols:
+            con.execute("ALTER TABLE orders ADD COLUMN original_amount REAL NOT NULL DEFAULT 0")
             # Avoid sending a surprise reminder immediately after upgrading existing orders.
             con.execute("UPDATE orders SET last_reminder_at=? WHERE last_reminder_at IS NULL",
                         (datetime.now().isoformat(timespec="minutes"),))
@@ -123,6 +136,7 @@ def admin_kb():
         [InlineKeyboardButton(text="📈 Отчёт за неделю", callback_data="adm:weekly")],
         [InlineKeyboardButton(text="🗂 Управление портфолио", callback_data="adm:portfolio")],
         [InlineKeyboardButton(text="⭐ Отзывы клиентов", callback_data="adm:reviews")],
+        [InlineKeyboardButton(text="🎟 Промокоды и скидки", callback_data="adm:promo")],
     ])
 
 def order_actions(order_id):
@@ -140,6 +154,7 @@ class OrderForm(StatesGroup):
     service = State()
     description = State()
     budget = State()
+    promo = State()
     contact = State()
 
 class ReviewForm(StatesGroup):
@@ -157,6 +172,9 @@ class AdminForm(StatesGroup):
     amount = State()
     payment = State()
     deadline = State()
+    promo_code = State()
+    promo_discount = State()
+    promo_limit = State()
 
 async def register_client(user):
     with db() as con:
@@ -252,6 +270,25 @@ async def order_description(message: Message, state: FSMContext):
 @dp.message(OrderForm.budget)
 async def order_budget(message: Message, state: FSMContext):
     await state.update_data(budget=message.text.strip())
+    await state.set_state(OrderForm.promo)
+    await message.answer("🎟 Если у вас есть промокод, отправьте его. Если нет — напишите «Нет».")
+
+@dp.message(OrderForm.promo)
+async def order_promo(message: Message, state: FSMContext):
+    code = (message.text or "").strip().upper()
+    if code in ("НЕТ", "НЕТУ", "NO", "-"):
+        code = ""
+    if code:
+        with db() as con:
+            promo = con.execute("SELECT * FROM promo_codes WHERE code=? AND active=1", (code,)).fetchone()
+        if not promo or (promo["max_uses"] > 0 and promo["uses"] >= promo["max_uses"]):
+            await message.answer("❌ Промокод не найден, отключён или лимит его использований исчерпан. Попробуйте ещё раз или напишите «Нет».")
+            return
+        await state.update_data(promo_code=code)
+        label = f"{promo['discount_value']:g}%" if promo["discount_type"] == "percent" else f"{promo['discount_value']:g} ₽"
+        await message.answer(f"✅ Промокод <b>{escape(code)}</b> принят. Скидка: {label}. Она будет учтена при согласовании стоимости.")
+    else:
+        await state.update_data(promo_code="")
     await state.set_state(OrderForm.contact)
     await message.answer("Оставьте контакт для связи: @username или номер телефона.")
 
@@ -261,10 +298,10 @@ async def order_contact(message: Message, state: FSMContext):
     user = message.from_user
     with db() as con:
         cur = con.execute(
-            "INSERT INTO orders(user_id,name,contact,service,description,budget,status,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO orders(user_id,name,contact,service,description,budget,status,created_at,promo_code) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (user.id, data["name"], message.text.strip(), data["service"], data["description"],
-             data["budget"], "Новый", datetime.now().strftime("%d.%m.%Y %H:%M"))
+             data["budget"], "Новый", datetime.now().strftime("%d.%m.%Y %H:%M"), data.get("promo_code", ""))
         )
         oid = cur.lastrowid
     await state.clear()
@@ -275,7 +312,8 @@ async def order_contact(message: Message, state: FSMContext):
         f"🆕 <b>Заявка №{oid}</b>\nКлиент: {escape(data['name'])}\n"
         f"Telegram: @{escape(user.username or 'не указан')} (ID: <code>{user.id}</code>)\n"
         f"Контакт: {escape(message.text.strip())}\nУслуга: {escape(data['service'])}\n"
-        f"Задача: {escape(data['description'])}\nБюджет: {escape(data['budget'])}\nПриоритет: Обычный\nДедлайн: не установлен",
+        f"Задача: {escape(data['description'])}\nБюджет: {escape(data['budget'])}\n"
+        f"Промокод: {escape(data.get('promo_code') or 'не указан')}\nПриоритет: Обычный\nДедлайн: не установлен",
         reply_markup=order_actions(oid)
     )
 
@@ -517,10 +555,27 @@ async def amount_finish(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     with db() as con:
-        con.execute("UPDATE orders SET amount=?, last_reminder_at=? WHERE id=?",
-                    (amount, datetime.now().isoformat(timespec="minutes"), data["order_id"]))
+        order = con.execute("SELECT promo_code FROM orders WHERE id=?", (data["order_id"],)).fetchone()
+        if not order:
+            await message.answer("Заказ не найден."); await state.clear(); return
+        original = amount
+        discount = 0.0
+        code = (order["promo_code"] or "").upper()
+        if code:
+            promo = con.execute("SELECT * FROM promo_codes WHERE code=? AND active=1", (code,)).fetchone()
+            if promo and (promo["max_uses"] == 0 or promo["uses"] < promo["max_uses"]):
+                discount = original * promo["discount_value"] / 100 if promo["discount_type"] == "percent" else promo["discount_value"]
+                discount = min(original, discount)
+                con.execute("UPDATE promo_codes SET uses=uses+1 WHERE id=?", (promo["id"],))
+            else:
+                code = ""
+                con.execute("UPDATE orders SET promo_code='' WHERE id=?", (data["order_id"],))
+        final_amount = max(original - discount, 0)
+        con.execute("UPDATE orders SET amount=?, original_amount=?, discount=?, last_reminder_at=? WHERE id=?",
+                    (final_amount, original, discount, datetime.now().isoformat(timespec="minutes"), data["order_id"]))
     await state.clear()
-    await message.answer(f"✅ Для заказа №{data['order_id']} записана сумма {amount:.0f} ₽.")
+    note = f"\nСкидка по промокоду: {discount:.2f} ₽" if discount else ""
+    await message.answer(f"✅ Для заказа №{data['order_id']} записана итоговая сумма {final_amount:.2f} ₽.{note}")
 
 @dp.callback_query(F.data.startswith("pay:"))
 async def payment_start(call: CallbackQuery, state: FSMContext):
@@ -667,6 +722,72 @@ async def save_priority(call: CallbackQuery):
             await call.answer("Заказ не найден", show_alert=True); return
     await call.message.answer(f"✅ Приоритет заказа №{oid}: {escape(priority)}.")
     await call.answer("Сохранено")
+
+@dp.callback_query(F.data == "adm:promo")
+async def promo_admin(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    with db() as con:
+        rows = con.execute("SELECT code,discount_type,discount_value,max_uses,uses,active FROM promo_codes ORDER BY id DESC LIMIT 20").fetchall()
+    lines = []
+    for r in rows:
+        value = f"{r['discount_value']:g}%" if r["discount_type"] == "percent" else f"{r['discount_value']:g} ₽"
+        limit = "без лимита" if not r["max_uses"] else f"{r['uses']}/{r['max_uses']}"
+        lines.append(f"• <b>{escape(r['code'])}</b> — {value}, {limit}, {'активен' if r['active'] else 'выключен'}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➕ Создать промокод", callback_data="promo:create")]])
+    await call.message.answer("🎟 <b>Промокоды</b>\n\n" + ("\n".join(lines) if lines else "Промокодов пока нет."), reply_markup=kb)
+    await call.answer()
+
+@dp.callback_query(F.data == "promo:create")
+async def promo_create_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    await state.set_state(AdminForm.promo_code)
+    await call.message.answer("Введите код промокода латинскими буквами и цифрами (например, KIMO10).")
+    await call.answer()
+
+@dp.message(AdminForm.promo_code)
+async def promo_code_enter(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID: return
+    code = (message.text or "").strip().upper()
+    if not code or len(code) > 24 or not code.replace("_", "").isalnum():
+        await message.answer("Используйте до 24 латинских букв, цифр или подчёркиваний."); return
+    with db() as con:
+        if con.execute("SELECT 1 FROM promo_codes WHERE code=?", (code,)).fetchone():
+            await message.answer("Такой промокод уже существует. Введите другой."); return
+    await state.update_data(new_promo_code=code)
+    await state.set_state(AdminForm.promo_discount)
+    await message.answer("Введите скидку: например, 10% или 500 (фиксированная скидка в рублях).")
+
+@dp.message(AdminForm.promo_discount)
+async def promo_discount_enter(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID: return
+    raw = (message.text or "").strip().replace(",", ".").replace(" ", "")
+    is_percent = raw.endswith("%")
+    if is_percent: raw = raw[:-1]
+    try: value = float(raw)
+    except ValueError: value = 0
+    if value <= 0 or (is_percent and value > 100):
+        await message.answer("Введите корректную скидку: от 0 до 100% или положительную сумму в рублях."); return
+    await state.update_data(discount_type="percent" if is_percent else "fixed", discount_value=value)
+    await state.set_state(AdminForm.promo_limit)
+    await message.answer("Укажите максимальное число использований. 0 — без ограничения.")
+
+@dp.message(AdminForm.promo_limit)
+async def promo_limit_enter(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID: return
+    try: limit = int((message.text or "").strip())
+    except ValueError: limit = -1
+    if limit < 0:
+        await message.answer("Введите целое число: 0 — без ограничения."); return
+    data = await state.get_data()
+    with db() as con:
+        con.execute("INSERT INTO promo_codes(code,discount_type,discount_value,max_uses,created_at) VALUES(?,?,?,?,?)",
+                    (data["new_promo_code"], data["discount_type"], data["discount_value"], limit,
+                     datetime.now().strftime("%d.%m.%Y %H:%M")))
+    await state.clear()
+    val = f"{data['discount_value']:g}%" if data["discount_type"] == "percent" else f"{data['discount_value']:g} ₽"
+    await message.answer(f"✅ Промокод <b>{escape(data['new_promo_code'])}</b> создан. Скидка: {val}. Лимит: {limit or 'без ограничений'}.")
 
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_sections(call: CallbackQuery):

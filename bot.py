@@ -411,10 +411,26 @@ async def admin_sections(call: CallbackQuery):
                 "Это не подтверждение фактической оплаты.</i>"
             )
         elif action == "clients":
-            rows = con.execute("SELECT full_name,username,user_id FROM clients ORDER BY first_seen DESC LIMIT 20").fetchall()
-            text = "👥 <b>Клиенты</b>\n\n" + ("\n".join(
-                f"{escape(r['full_name'])} — @{escape(r['username'] or 'нет')} (ID: <code>{r['user_id']}</code>)" for r in rows
-            ) or "Пока нет клиентов.")
+            rows = con.execute(
+                """SELECT c.full_name,c.username,c.user_id,
+                          COUNT(o.id) AS orders_count,
+                          COALESCE(SUM(CASE WHEN o.status!='Отменён' THEN o.amount ELSE 0 END),0) AS total_amount
+                   FROM clients c LEFT JOIN orders o ON o.user_id=c.user_id
+                   GROUP BY c.user_id
+                   ORDER BY MAX(o.created_at) DESC, c.first_seen DESC
+                   LIMIT 20"""
+            ).fetchall()
+            text = "👥 <b>База клиентов</b>\\n\\nВыберите клиента, чтобы открыть его карточку."
+            client_buttons = [
+                [InlineKeyboardButton(
+                    text=f"{(r['full_name'] or 'Без имени')[:24]} · {r['orders_count']} зак.",
+                    callback_data=f"client:{r['user_id']}"
+                )]
+                for r in rows
+            ]
+            if not rows:
+                text = "👥 <b>База клиентов</b>\\n\\nПока нет клиентов."
+            clients_markup = InlineKeyboardMarkup(inline_keyboard=client_buttons) if client_buttons else None
         else:
             where = "WHERE status='Новый'" if action == "new" else ""
             rows = con.execute(f"SELECT id,name,service,status,created_at FROM orders {where} ORDER BY id DESC LIMIT 15").fetchall()
@@ -422,7 +438,10 @@ async def admin_sections(call: CallbackQuery):
             text += "\n\n".join(
                 f"№{r['id']} • {escape(r['name'])}\n{escape(r['service'])}\nСтатус: {escape(r['status'])} • {escape(r['created_at'])}" for r in rows
             ) or "Заявок пока нет."
-    await call.message.answer(text)
+    if action == "clients":
+        await call.message.answer(text, reply_markup=clients_markup)
+    else:
+        await call.message.answer(text)
     if action in ("new", "orders"):
         with db() as con:
             where = "WHERE status='Новый'" if action == "new" else ""
@@ -430,6 +449,70 @@ async def admin_sections(call: CallbackQuery):
         for row in ids:
             await call.message.answer(f"Управление заказом №{row['id']}", reply_markup=order_actions(row["id"]))
     await call.answer()
+
+@dp.callback_query(F.data.startswith("client:"))
+async def show_client_card(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+
+    user_id = int(call.data.split(":", 1)[1])
+    with db() as con:
+        client = con.execute(
+            "SELECT user_id,username,full_name,first_seen FROM clients WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        if not client:
+            await call.answer("Клиент не найден", show_alert=True)
+            return
+
+        stats = con.execute(
+            """SELECT COUNT(*) AS total_orders,
+                      SUM(CASE WHEN status='Завершён' THEN 1 ELSE 0 END) AS completed_orders,
+                      COALESCE(SUM(CASE WHEN status!='Отменён' THEN amount ELSE 0 END),0) AS total_amount,
+                      MAX(created_at) AS last_order
+               FROM orders WHERE user_id=?""",
+            (user_id,)
+        ).fetchone()
+        orders = con.execute(
+            """SELECT id,service,status,created_at,amount
+               FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10""",
+            (user_id,)
+        ).fetchall()
+        latest_contact = con.execute(
+            "SELECT contact FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 1",
+            (user_id,)
+        ).fetchone()
+
+    username = f"@{escape(client['username'])}" if client["username"] else "не указан"
+    contact = escape(latest_contact["contact"]) if latest_contact else "пока нет"
+    history = "\\n\\n".join(
+        f"№{r['id']} · {escape(r['service'])}\\n"
+        f"Статус: {escape(r['status'])} · {r['amount'] or 0:.0f} ₽\\n"
+        f"Дата: {escape(r['created_at'])}"
+        for r in orders
+    ) or "Заказов пока нет."
+
+    text = (
+        "👤 <b>Карточка клиента</b>\\n\\n"
+        f"Имя: <b>{escape(client['full_name'] or 'Не указано')}</b>\\n"
+        f"Telegram: {username}\\n"
+        f"ID: <code>{user_id}</code>\\n"
+        f"Контакт из последней заявки: {contact}\\n\\n"
+        f"Всего заказов: <b>{stats['total_orders'] or 0}</b>\\n"
+        f"Завершено: <b>{stats['completed_orders'] or 0}</b>\\n"
+        f"Сумма неотменённых заказов: <b>{stats['total_amount']:.0f} ₽</b>\\n"
+        f"Последний заказ: {escape(stats['last_order'] or 'нет')}\\n\\n"
+        "<b>История заказов:</b>\\n" + history
+    )
+    await call.message.answer(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="↩️ К списку клиентов", callback_data="adm:clients")]
+        ])
+    )
+    await call.answer()
+
 
 @dp.message()
 async def fallback(message: Message):
@@ -441,3 +524,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+        

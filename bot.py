@@ -86,6 +86,10 @@ def init_db():
         ocols = {r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()}
         if "last_reminder_at" not in ocols:
             con.execute("ALTER TABLE orders ADD COLUMN last_reminder_at TEXT")
+        if "due_date" not in ocols:
+            con.execute("ALTER TABLE orders ADD COLUMN due_date TEXT")
+        if "priority" not in ocols:
+            con.execute("ALTER TABLE orders ADD COLUMN priority TEXT NOT NULL DEFAULT 'Обычный'")
             # Avoid sending a surprise reminder immediately after upgrading existing orders.
             con.execute("UPDATE orders SET last_reminder_at=? WHERE last_reminder_at IS NULL",
                         (datetime.now().isoformat(timespec="minutes"),))
@@ -115,6 +119,8 @@ def admin_kb():
         [InlineKeyboardButton(text="💰 Изменить прайс", callback_data="adm:prices"),
          InlineKeyboardButton(text="🖼 Добавить работу", callback_data="adm:addwork")],
         [InlineKeyboardButton(text="💼 Финансы", callback_data="adm:finance")],
+        [InlineKeyboardButton(text="📅 Календарь и дедлайны", callback_data="adm:calendar")],
+        [InlineKeyboardButton(text="📈 Отчёт за неделю", callback_data="adm:weekly")],
         [InlineKeyboardButton(text="🗂 Управление портфолио", callback_data="adm:portfolio")],
         [InlineKeyboardButton(text="⭐ Отзывы клиентов", callback_data="adm:reviews")],
     ])
@@ -125,6 +131,8 @@ def order_actions(order_id):
     rows.append([InlineKeyboardButton(text="💵 Указать сумму заказа", callback_data=f"amount:{order_id}")])
     rows.append([InlineKeyboardButton(text="💳 Зафиксировать оплату", callback_data=f"pay:{order_id}")])
     rows.append([InlineKeyboardButton(text="📜 История оплат", callback_data=f"payhist:{order_id}")])
+    rows.append([InlineKeyboardButton(text="📅 Установить дедлайн", callback_data=f"deadline:{order_id}")])
+    rows.append([InlineKeyboardButton(text="🚦 Приоритет", callback_data=f"priority:{order_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 class OrderForm(StatesGroup):
@@ -148,6 +156,7 @@ class AdminForm(StatesGroup):
     portfolio_edit_caption = State()
     amount = State()
     payment = State()
+    deadline = State()
 
 async def register_client(user):
     with db() as con:
@@ -266,7 +275,7 @@ async def order_contact(message: Message, state: FSMContext):
         f"🆕 <b>Заявка №{oid}</b>\nКлиент: {escape(data['name'])}\n"
         f"Telegram: @{escape(user.username or 'не указан')} (ID: <code>{user.id}</code>)\n"
         f"Контакт: {escape(message.text.strip())}\nУслуга: {escape(data['service'])}\n"
-        f"Задача: {escape(data['description'])}\nБюджет: {escape(data['budget'])}",
+        f"Задача: {escape(data['description'])}\nБюджет: {escape(data['budget'])}\nПриоритет: Обычный\nДедлайн: не установлен",
         reply_markup=order_actions(oid)
     )
 
@@ -600,6 +609,65 @@ async def payment_history(call: CallbackQuery):
     await call.message.answer(f"📜 <b>История оплат заказа №{order_id}</b>\n\nСтоимость: {total:.2f} ₽\nОплачено: {paid:.2f} ₽\nОстаток: {balance:.2f} ₽\n\n{details}")
     await call.answer()
 
+@dp.callback_query(F.data.startswith("deadline:"))
+async def set_deadline_start(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    oid = int(call.data.split(":")[1])
+    with db() as con:
+        exists = con.execute("SELECT id FROM orders WHERE id=?", (oid,)).fetchone()
+    if not exists:
+        await call.answer("Заказ не найден", show_alert=True); return
+    await state.set_state(AdminForm.deadline)
+    await state.update_data(deadline_order_id=oid)
+    await call.message.answer(f"📅 Укажи дедлайн для заказа №{oid} в формате ДД.ММ.ГГГГ, например 25.12.2026. Чтобы убрать дедлайн, отправь 0.")
+    await call.answer()
+
+@dp.message(AdminForm.deadline)
+async def save_deadline(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    raw = (message.text or "").strip()
+    data = await state.get_data()
+    oid = int(data["deadline_order_id"])
+    if raw == "0":
+        value = None
+    else:
+        try:
+            value = datetime.strptime(raw, "%d.%m.%Y").date().isoformat()
+        except ValueError:
+            await message.answer("Неверный формат. Введи дату как ДД.ММ.ГГГГ, например 25.12.2026.")
+            return
+    with db() as con:
+        con.execute("UPDATE orders SET due_date=? WHERE id=?", (value, oid))
+    await state.clear()
+    await message.answer(f"✅ Дедлайн заказа №{oid}: {datetime.strptime(value, '%Y-%m-%d').strftime('%d.%m.%Y') if value else 'не установлен'}.", reply_markup=order_actions(oid))
+
+@dp.callback_query(F.data.startswith("priority:"))
+async def priority_menu(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    oid = int(call.data.split(":")[1])
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🟢 Обычный", callback_data=f"setpriority:{oid}:Обычный")],
+        [InlineKeyboardButton(text="🟠 Срочный", callback_data=f"setpriority:{oid}:Срочный")],
+        [InlineKeyboardButton(text="🔴 Очень срочный", callback_data=f"setpriority:{oid}:Очень срочный")],
+    ])
+    await call.message.answer(f"Выбери приоритет заказа №{oid}:", reply_markup=markup)
+    await call.answer()
+
+@dp.callback_query(F.data.startswith("setpriority:"))
+async def save_priority(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True); return
+    _, oid, priority = call.data.split(":", 2)
+    with db() as con:
+        cur = con.execute("UPDATE orders SET priority=? WHERE id=?", (priority, int(oid)))
+        if cur.rowcount == 0:
+            await call.answer("Заказ не найден", show_alert=True); return
+    await call.message.answer(f"✅ Приоритет заказа №{oid}: {escape(priority)}.")
+    await call.answer("Сохранено")
+
 @dp.callback_query(F.data.startswith("adm:"))
 async def admin_sections(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
@@ -631,6 +699,47 @@ async def admin_sections(call: CallbackQuery):
                 "<i>Поступления учитываются только после ручной фиксации администратором в карточке заказа. "
                 "Проверьте банковские/платёжные операции отдельно.</i>"
             )
+        elif action == "calendar":
+            rows = con.execute("SELECT id,name,service,status,due_date,priority FROM orders WHERE due_date IS NOT NULL AND status NOT IN ('Завершён','Отменён') ORDER BY due_date ASC LIMIT 30").fetchall()
+            today = datetime.now().date()
+            if rows:
+                parts = []
+                for r in rows:
+                    d = datetime.strptime(r["due_date"], "%Y-%m-%d").date()
+                    label = "ПРОСРОЧЕН" if d < today else ("СЕГОДНЯ" if d == today else "")
+                    parts.append(f"№{r['id']} · {escape(r['name'])}\n{escape(r['service'])}\nДедлайн: <b>{d.strftime('%d.%m.%Y')}</b> {label}\nПриоритет: {escape(r['priority'] or 'Обычный')} · {escape(r['status'])}")
+                text = "📅 <b>Календарь заказов</b>\n\n" + "\n\n".join(parts)
+            else:
+                text = "📅 <b>Календарь заказов</b>\n\nДедлайны пока не установлены. Открой заказ и нажми «Установить дедлайн»."
+        elif action == "weekly":
+            since = datetime.now() - timedelta(days=7)
+            order_rows = con.execute("SELECT id,created_at,amount,status FROM orders").fetchall()
+            new_count = completed_count = 0
+            order_value = 0.0
+            for r in order_rows:
+                try:
+                    created = datetime.strptime(r['created_at'], "%d.%m.%Y %H:%M")
+                except (ValueError, TypeError):
+                    continue
+                if created >= since:
+                    new_count += 1
+                    order_value += float(r['amount'] or 0)
+                    if r['status'] == 'Завершён': completed_count += 1
+            payment_rows = con.execute("SELECT amount,created_at FROM payments").fetchall()
+            received = 0.0
+            for r in payment_rows:
+                try:
+                    paid_at = datetime.strptime(r['created_at'], "%d.%m.%Y %H:%M")
+                except (ValueError, TypeError):
+                    continue
+                if paid_at >= since:
+                    received += float(r['amount'] or 0)
+            text = ("📈 <b>Отчёт за последние 7 дней</b>\n\n"
+                    f"Новых заказов: <b>{new_count}</b>\n"
+                    f"Сумма стоимости новых заказов: <b>{order_value:.2f} ₽</b>\n"
+                    f"Завершено заказов из общего списка, созданных за период: <b>{completed_count}</b>\n"
+                    f"Зафиксировано поступлений: <b>{received:.2f} ₽</b>\n\n"
+                    "<i>Отчёт учитывает даты создания заказов и ручной фиксации платежей.</i>")
         elif action == "reviews":
             stats = con.execute("SELECT COUNT(*) AS n, COALESCE(AVG(rating),0) AS avg_rating FROM reviews").fetchone()
             rows = con.execute(
@@ -688,7 +797,9 @@ async def admin_sections(call: CallbackQuery):
                 paid_row = con.execute("SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE order_id=?", (r["id"],)).fetchone()
                 paid_value = float(paid_row["total"] or 0)
                 due_value = max(float(r["amount"] or 0) - paid_value, 0)
-                order_lines.append(f"№{r['id']} • {escape(r['name'])}\n{escape(r['service'])}\nСтатус: {escape(r['status'])} • {escape(r['created_at'])}\nОплачено: {paid_value:.2f} ₽ · Остаток: {due_value:.2f} ₽")
+                extra = con.execute("SELECT due_date,priority FROM orders WHERE id=?", (r["id"],)).fetchone()
+                due_label = datetime.strptime(extra['due_date'], "%Y-%m-%d").strftime("%d.%m.%Y") if extra['due_date'] else "не задан"
+                order_lines.append(f"№{r['id']} • {escape(r['name'])}\n{escape(r['service'])}\nСтатус: {escape(r['status'])} • {escape(r['created_at'])}\nПриоритет: {escape(extra['priority'] or 'Обычный')} · Дедлайн: {due_label}\nОплачено: {paid_value:.2f} ₽ · Остаток: {due_value:.2f} ₽")
             text += "\n\n".join(order_lines) or "Заявок пока нет."
     if action == "clients":
         await call.message.answer(text, reply_markup=clients_markup)
